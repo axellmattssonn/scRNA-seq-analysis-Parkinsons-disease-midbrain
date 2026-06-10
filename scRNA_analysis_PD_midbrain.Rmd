@@ -1,0 +1,462 @@
+---
+title: "scRNA_analysis_PD_midbrain"
+author: "Axel Mattsson"
+date: "2025-12-01"
+output: html_document
+---
+
+```{r}
+
+library(data.table)
+library(Matrix)
+library(Seurat)
+library(dplyr)
+library(ggplot2)
+library(dplyr)
+library(tidyr)
+library(ggpubr)
+library(DESeq2)
+library(mclust)
+library(biomaRt)
+```
+
+```{r}
+
+
+
+meta <- fread("IPDCO_hg_midbrain_cell.tsv")
+
+# Keep only microglia
+micro_meta <- meta[cell_ontology == "Microglia"]
+micro_barcodes <- micro_meta$barcode[!is.na(micro_meta$barcode)]
+length(micro_barcodes)
+
+# gene names
+genes <- fread("IPDCO_hg_midbrain_genes.tsv")
+gene_names <- genes$gene
+
+# barcodes for microglia
+umi_micro <- fread(
+  "IPDCO_hg_midbrain_UMI.tsv",
+  select = micro_barcodes)
+
+# Check same nr of genes. Should be TRUE
+nrow(umi_micro) == length(gene_names)
+
+# convert to matrix
+mat_micro <- as.matrix(umi_micro)
+
+row.names(mat_micro) <- gene_names
+colnames(mat_micro) <- micro_barcodes
+
+
+# Make sparse, since many zeros thus saving memory
+sparse_micro <- Matrix(mat_micro, sparse = TRUE)
+
+
+# Seurat Object
+micro <- CreateSeuratObject(
+  counts = sparse_micro,
+  project = "GSE157783_microglia",
+  min.cells = 3,
+  min.features = 200
+)
+
+# Add metadata
+micro_meta_df <- as.data.frame(micro_meta)
+rownames(micro_meta_df) <- micro_meta_df$barcode
+micro_meta_df <- micro_meta_df[colnames(micro), ]
+
+micro <- AddMetaData(micro, micro_meta_df)
+
+
+# Seurat workflow for scaling and normalizing data. Find clusters among the microglia.
+micro <- NormalizeData(micro)
+micro <- FindVariableFeatures(micro, nfeatures = 2000)
+micro <- ScaleData(micro)
+micro <- RunPCA(micro, npcs = 30)
+micro <- FindNeighbors(micro, dims = 1:20)
+micro <- FindClusters(micro, resolution = 0.4)
+micro <- RunUMAP(micro, dims = 1:20)
+
+
+DimPlot(micro, reduction = "umap", group.by = "diagnosis")+
+  theme(
+    plot.title = element_blank()
+  )
+
+
+
+
+# ----------------------------
+
+
+# Get ensembl genes
+
+ens_ids <- rownames(micro)
+
+mart <- useEnsembl(biomart = "genes", dataset = "hsapiens_gene_ensembl")
+
+mapping <- getBM(
+  attributes = c("ensembl_gene_id", "hgnc_symbol"),
+  filters    = "ensembl_gene_id",
+  values     = ens_ids,
+  mart       = mart
+)
+
+lookup <- setNames(mapping$hgnc_symbol, mapping$ensembl_gene_id)
+
+gene_symbols <- lookup[ens_ids]
+
+no_symbol <- is.na(gene_symbols)
+gene_symbols[no_symbol] <- ens_ids[no_symbol]
+
+gene_symbols_unique <- make.unique(gene_symbols)
+rownames(micro) <- gene_symbols_unique
+
+bad_genes <- which(rownames(micro) == "" | is.na(rownames(micro)))
+length(bad_genes)
+
+if (length(bad_genes) > 0) {
+  micro <- micro[-bad_genes, ]
+}
+
+# ---------------
+
+
+# Group by diagnosis
+micro$diagnosis <- ifelse(grepl("^PD", micro$patient), "PD", "Control")
+table(micro$diagnosis)
+DimPlot(micro, reduction = "umap", group.by = "diagnosis")
+
+saveRDS(micro, file = "GSE157783_microglia_beforeactivated.rds")
+
+
+```
+
+```{r }
+
+micro <- readRDS("GSE157783_microglia_beforeactivated.rds")
+
+# remove likely oligodentrocytes
+Idents(micro) <- "seurat_clusters"
+micro <- subset(micro, idents = c(4, 9), invert = TRUE)
+table(Idents(micro))
+
+DimPlot(micro, label = TRUE)
+
+```
+
+```{r , activated microlgia}
+
+
+
+# Determine Activated microglia. Assign a activation and homeostatic score that can divide the microglia
+
+activated <- c("IL1B", "GPNMB", "HSP90AA1", "HSPA1A")
+homeo    <- c("P2RY12","CX3CR1","TMEM119")
+
+micro <- AddModuleScore(
+  micro,
+  features = list(activated),
+  name     = "Act"
+)
+
+micro <- AddModuleScore(
+  micro,
+  features = list(homeo),
+  name     = "Homeo"
+)
+
+
+micro$act_homeo_delta <- micro$Act1 - micro$Homeo1
+
+
+# mclust, model-based scoring based of the activation and homeostatic scores
+
+
+scores <- micro$act_homeo_delta
+
+# Fit 2-component Gaussian mixture
+fit <- Mclust(scores, G = 2)
+
+# Which component has higher mean?
+comp_means <- tapply(scores, fit$classification, mean)
+activated_comp <- which.max(comp_means)
+
+# Assign cells
+micro$state <- ifelse(
+  fit$classification == activated_comp,
+  "activated",
+  "not_activated"
+)
+
+Idents(micro) <- "state"
+
+marker_activated <- FindMarkers(micro, ident.1="activated", ident.2="not_activated")
+
+
+DimPlot(micro, group.by = "state", split.by = "diagnosis", reduction = "umap")
+
+
+DimPlot(micro, split.by = "diagnosis", group.by = "state", cols = c("red", "forestgreen"))+
+  theme(
+    plot.title  = element_blank(),
+    
+    ## Axis text
+    axis.text.x = element_text(size = 16),
+    axis.text.y = element_text(size = 16),
+    axis.title.x = element_text(size = 18),
+    axis.title.y = element_text(size = 18),
+    
+    ## Legend
+    legend.title = element_text(size = 30),
+    legend.text  = element_text(size = 20),
+    
+    strip.text   = element_text(size = 20, face = "bold")
+  )
+
+DimPlot(micro, group.by = "diagnosis")+
+  theme(
+    plot.title  = element_blank(),
+    
+    ## Axis text
+    axis.text.x = element_text(size = 16),
+    axis.text.y = element_text(size = 16),
+    axis.title.x = element_text(size = 18),
+    axis.title.y = element_text(size = 18),
+    
+    ## Legend
+    legend.title = element_text(size = 30),
+    legend.text  = element_text(size = 20),
+    
+    strip.text   = element_text(size = 20, face = "bold")
+  )
+  
+
+
+# Activated and not activated
+table(micro$state, micro$diagnosis)
+
+```
+
+```{r}
+
+
+# Gene scoring
+# Define gene sets
+
+nox2_core <- c(
+  "CYBB",   # gp91phox (NOX2 catalytic subunit)
+  "CYBA",   # p22phox
+  "NCF1",   # p47phox
+  "NCF2",   # p67phox
+  "NCF4",   # p40phox
+  "RAC1",   # small GTPase required for NOX2 activation
+  "RAC2"    # microglia often use RAC1 > RAC2 but include both
+)
+
+nox2_core <- intersect(nox2_core,rownames(micro))
+
+nox2_regulators <- c(
+  "BTK",        # Bruton's tyrosine kinase (strong NOX2 activator)
+  "SYK",        # upstream immune activation kinase
+  "LYN",        # activates SYK
+  "HCK",        # microglial FcγR kinase
+  "FCER1G",     # adapter for Fcγ receptors (IgG-induced NOX2 burst)
+  "FCGR1A",     # FcγRI
+  "FCGR2A",     # FcγRIIA
+  "FCGR3A",     # FcγRIIIA
+  "PIK3CG",     # PI3K gamma – controls RAC activation
+  "PIK3CD",     # PI3K delta
+  "VAV1",       # GEF for RAC1
+  "ARHGEF6",    # RAC GEF
+  "ARHGEF7"     # RAC GEF
+)
+
+nox2_regulators <- intersect(nox2_regulators, rownames(micro))
+
+
+ros_response <- c(
+  "SOD1", "SOD2",
+  "CAT",               # catalase
+  "GPX1", "GPX4",      # glutathione peroxidases
+  "GSR",               # glutathione reductase
+  "PRDX1", "PRDX2", "PRDX5", "PRDX6",
+  "TXN", "TXNIP",
+  "HMOX1", "HMOX2",
+  "NFE2L2",            # NRF2 transcription factor
+  "KEAP1",             # regulator of NRF2
+  "GCLC", "GCLM"
+)
+
+ros_response <- intersect(ros_response, rownames(micro))
+
+nox2_list <- c(nox2_core, nox2_regulators, ros_response)
+
+micro <- AddModuleScore(
+  micro,
+  features = list(nox2_list),
+  name = "NOX2"
+)
+
+
+gene_sets <- list(
+  nox2_core       = nox2_core,
+  nox2_regulators = nox2_regulators,
+  ros_response    = ros_response
+)
+
+
+
+# 2) Add module scores (this creates 3 metadata columns)
+micro <- AddModuleScore(
+  micro,
+  features = gene_sets,
+  name = names(gene_sets)  # gives prefixes matching each set
+)
+
+
+VlnPlot(
+  micro,
+  features = c("nox2_core1", "nox2_regulators2", "ros_response3"),
+  group.by = "diagnosis",
+  pt.size = 0
+) + NoLegend()
+
+
+Idents(micro) <- "state"
+
+# subset to activated cells
+micro_act <- subset(micro, idents = "activated")
+
+micro_act@meta.data <- dplyr::rename(
+  micro_act@meta.data,
+  "NOX2 core"       = nox2_core1,
+  "NOX2 regulators" = nox2_regulators2,
+  "ROS response"    = ros_response3
+)
+
+VlnPlot(
+  micro_act,
+  features = c("NOX2 core", "NOX2 regulators", "ROS response"),
+  group.by = "diagnosis",
+  pt.size = 0
+) +
+  NoLegend() &
+  theme(
+    axis.title.x = element_blank(),
+    strip.text   = element_text(size = 20, face = "bold"),
+    axis.text.x = element_text(size =20 )
+  )
+
+
+```
+
+```{r}
+
+
+
+
+VlnPlot(micro_act, features = "NOX21", group.by = "diagnosis", pt.size = 0)+
+  NoLegend()+
+  theme(
+    plot.title = element_blank(),
+    axis.title.x = element_blank()
+  )
+
+VlnPlot(micro, features = "NOX21", group.by = "diagnosis", pt.size = 0)+
+  NoLegend()+
+  theme(
+    plot.title = element_blank(),
+    axis.title.x = element_blank()
+  )
+
+df_all_cells <- FetchData(micro, vars = c("NOX21", "diagnosis","patient"))
+wilcox.test(NOX21 ~ diagnosis, data = df_all_cells, exact = FALSE)
+
+df_all_micro <- df_all_cells %>%
+  group_by(patient, diagnosis) %>%
+  summarise(mean_NOX2 = mean(NOX21), .groups= "drop")
+
+wilcox.test(mean_NOX2 ~ diagnosis, data = df_all_micro, exact = FALSE)
+
+ggplot(data = df_all_micro, aes(x = diagnosis, y = mean_NOX2, fill = diagnosis))+
+  geom_boxplot(outlier.shape = NA)+
+  stat_compare_means(comparisons = list(c("Control", "PD")),method = "wilcox.test", label = "p.format", size = 6)+
+  guides(fill = "none")+
+  theme_classic()+
+  labs(
+    x = NULL,
+    y = "NOX2 pathway score"
+  )+
+  theme(
+    axis.text.x = element_text(size = 16),
+    axis.title.y = element_text(size = 16)
+  )
+
+
+
+df_act <- FetchData(micro_act, vars = c("NOX21", "diagnosis", "patient"))
+
+df_patient <- df_act %>% 
+  group_by(patient, diagnosis) %>%
+  summarise(mean_NOX2 = mean(NOX21), .groups = "drop")
+
+
+ggplot(data = df_patient, aes(x = diagnosis, y = mean_NOX2, fill = diagnosis))+
+  geom_boxplot(outlier.shape = NA)+
+  stat_compare_means(comparisons = list(c("Control", "PD")),method = "wilcox.test", label = "p.format", size = 8)+
+  guides(fill = "none")+
+  theme_classic()+
+  labs(
+    x = NULL,
+    y = "NOX2 pathway score/patient"
+  )+
+  theme(
+    axis.text.x = element_text(size = 24),
+    axis.title.y = element_text(size = 24)
+  )
+
+
+
+# statitics
+
+wilcox.test(mean_NOX2 ~ diagnosis, data = df_patient)
+
+
+
+# PLOT
+
+
+ggplot(df_patient, aes(x = diagnosis, y = mean_NOX2)) +
+  geom_boxplot(outlier.shape = NA) +
+  geom_point(
+    position = position_jitter(width = 0.05),
+    size     = 3
+  ) +
+  theme_classic() +
+  stat_compare_means(method = "wilcox.test", label = "p.format") 
+
+
+#without points
+
+ggplot(df_patient, aes(x = diagnosis, y = mean_NOX2))+
+  geom_boxplot(outlier.shape = NA)+
+  theme_classic()+
+  stat_compare_means(method = "wilcox.test", label = "p.format")+
+  labs(
+    x = NULL,
+    y = "NOX2 pathway score"
+  ) 
+
+
+ggplot(df_patient, aes(x = diagnosis, y = mean_NOX2, fill = diagnosis)) +
+  geom_boxplot(outlier.shape = NA, width = 0.5, alpha = 0.6) +
+  theme_classic(base_size = 14) +
+  guides(fill = "none") +
+  labs(x = NULL, y = "NOX2 pathway score")+
+  stat_compare_means(method = "wilcox.test", label = "p.format")
+
+
+```
